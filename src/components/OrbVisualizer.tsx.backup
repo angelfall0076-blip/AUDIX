@@ -1,0 +1,82 @@
+import { useMemo } from 'react';
+import type { PaletteColors } from '../types/audix';
+import type { AudioAnalysisFrame } from '../visualizer/audioAnalysis';
+
+type Props = {
+  frame?: AudioAnalysisFrame | null;
+  fftLevels: number[];
+  activeColors: PaletteColors;
+  playing: boolean;
+};
+
+const PARTICLE_COUNT = 24;
+
+export default function OrbVisualizer({ frame, fftLevels, activeColors, playing }: Props) {
+  const bass = frame?.bands.bass ?? sample(fftLevels, 0.05, 0.25);
+  const mid = frame?.bands.mid ?? sample(fftLevels, 0.25, 0.65);
+  const high = frame?.bands.high ?? sample(fftLevels, 0.65, 1);
+  const subBass = frame?.bands.subBass ?? sample(fftLevels, 0, 0.1);
+  const beat = frame?.beatEnergy ?? 0;
+
+  const energy = Math.min(1, bass * 0.55 + mid * 0.25 + high * 0.2 + beat * 0.4);
+  const bounce = subBass * 0.08 + bass * 0.06 + beat * 0.08;
+
+  const particles = useMemo(() => {
+    return Array.from({ length: PARTICLE_COUNT }, (_, i) => {
+      const angle = (i / PARTICLE_COUNT) * Math.PI * 2;
+      return { angle, delay: (i % 6) * 0.08, radius: 0.46 + (i % 5) * 0.045 };
+    });
+  }, []);
+
+  return (
+    <section
+      className={`orb-visualizer ${playing ? 'is-playing' : ''}`}
+      aria-label="Real-time 3D audio orb"
+      style={{
+        ['--orb-bass' as string]: bass.toFixed(3),
+        ['--orb-mid' as string]: mid.toFixed(3),
+        ['--orb-high' as string]: high.toFixed(3),
+        ['--orb-energy' as string]: energy.toFixed(3),
+        ['--orb-bounce' as string]: bounce.toFixed(3),
+        ['--orb-primary' as string]: activeColors[0],
+        ['--orb-glow' as string]: activeColors[2],
+      } as React.CSSProperties}
+    >
+      <div className="orb-shadow" />
+      <div className="orb-ring orb-ring-a" />
+      <div className="orb-ring orb-ring-b" />
+      <div className="orb-ring orb-ring-c" />
+      <div className="orb-core" />
+      <div className="orb-particles">
+        {particles.map((p, i) => (
+          <span
+            key={i}
+            style={{
+              transform: `translate(-50%,-50%) rotate(${p.angle + high * 1.5}rad) translateX(${p.radius * (1 + energy * 0.18)}em)`,
+              animationDelay: `${p.delay}s`,
+              opacity: 0.35 + high * 0.45 + beat * 0.2,
+            }}
+          />
+        ))}
+      </div>
+      <div className="orb-readout" aria-hidden="true">
+        <span>BASS {Math.round(bass * 100)}</span>
+        <span>MID {Math.round(mid * 100)}</span>
+        <span>HIGH {Math.round(high * 100)}</span>
+      </div>
+    </section>
+  );
+}
+
+function sample(levels: number[], start: number, end: number): number {
+  if (!levels.length) return 0;
+  const a = Math.floor(start * (levels.length - 1));
+  const b = Math.floor(end * (levels.length - 1));
+  let sum = 0;
+  let count = 0;
+  for (let i = a; i <= b && i < levels.length; i++) {
+    sum += levels[i] ?? 0;
+    count++;
+  }
+  return count ? sum / (count * 100) : 0;
+}

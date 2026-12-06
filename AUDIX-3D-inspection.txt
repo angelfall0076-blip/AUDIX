@@ -1,0 +1,790 @@
+=== ORB VISUALIZER ===
+import { useMemo } from 'react';
+import type { PaletteColors } from '../types/audix';
+import type { AudioAnalysisFrame } from '../visualizer/audioAnalysis';
+
+type Props = {
+  frame?: AudioAnalysisFrame | null;
+  fftLevels: number[];
+  activeColors: PaletteColors;
+  playing: boolean;
+};
+
+const PARTICLE_COUNT = 24;
+
+export default function OrbVisualizer({ frame, fftLevels, activeColors, playing }: Props) {
+  const bass = frame?.bands.bass ?? sample(fftLevels, 0.05, 0.25);
+  const mid = frame?.bands.mid ?? sample(fftLevels, 0.25, 0.65);
+  const high = frame?.bands.high ?? sample(fftLevels, 0.65, 1);
+  const subBass = frame?.bands.subBass ?? sample(fftLevels, 0, 0.1);
+  const beat = frame?.beatEnergy ?? 0;
+
+  const energy = Math.min(1, bass * 0.55 + mid * 0.25 + high * 0.2 + beat * 0.4);
+  const bounce = subBass * 0.08 + bass * 0.06 + beat * 0.08;
+
+  const particles = useMemo(() => {
+    return Array.from({ length: PARTICLE_COUNT }, (_, i) => {
+      const angle = (i / PARTICLE_COUNT) * Math.PI * 2;
+      return { angle, delay: (i % 6) * 0.08, radius: 0.46 + (i % 5) * 0.045 };
+    });
+  }, []);
+
+  return (
+    <section
+      className={`orb-visualizer ${playing ? 'is-playing' : ''}`}
+      aria-label="Real-time 3D audio orb"
+      style={{
+        ['--orb-bass' as string]: bass.toFixed(3),
+        ['--orb-mid' as string]: mid.toFixed(3),
+        ['--orb-high' as string]: high.toFixed(3),
+        ['--orb-energy' as string]: energy.toFixed(3),
+        ['--orb-bounce' as string]: bounce.toFixed(3),
+        ['--orb-primary' as string]: activeColors[0],
+        ['--orb-glow' as string]: activeColors[2],
+      } as React.CSSProperties}
+    >
+      <div className="orb-shadow" />
+      <div className="orb-ring orb-ring-a" />
+      <div className="orb-ring orb-ring-b" />
+      <div className="orb-ring orb-ring-c" />
+      <div className="orb-core" />
+      <div className="orb-particles">
+        {particles.map((p, i) => (
+          <span
+            key={i}
+            style={{
+              transform: `translate(-50%,-50%) rotate(${p.angle + high * 1.5}rad) translateX(${p.radius * (1 + energy * 0.18)}em)`,
+              animationDelay: `${p.delay}s`,
+              opacity: 0.35 + high * 0.45 + beat * 0.2,
+            }}
+          />
+        ))}
+      </div>
+      <div className="orb-readout" aria-hidden="true">
+        <span>BASS {Math.round(bass * 100)}</span>
+        <span>MID {Math.round(mid * 100)}</span>
+        <span>HIGH {Math.round(high * 100)}</span>
+      </div>
+    </section>
+  );
+}
+
+function sample(levels: number[], start: number, end: number): number {
+  if (!levels.length) return 0;
+  const a = Math.floor(start * (levels.length - 1));
+  const b = Math.floor(end * (levels.length - 1));
+  let sum = 0;
+  let count = 0;
+  for (let i = a; i <= b && i < levels.length; i++) {
+    sum += levels[i] ?? 0;
+    count++;
+  }
+  return count ? sum / (count * 100) : 0;
+}
+
+=== AUDIO ANALYSIS ===
+import type { AudioFftEvent } from '../types/audix';
+import { BeatDetector } from './beatDetector';
+
+/**
+ * Shared real-audio analysis used by both Now Playing and Visualizer Studio.
+ *
+ * The native plugin emits normalised linear FFT magnitudes plus the actual
+ * sample rate / FFT size. This module maps those bins to real frequency
+ * ranges, smooths them, and derives bass energy and beat pulses. No audio is
+ * captured here; it only consumes the existing AUDIX `audioFft` event.
+ */
+
+export const FREQUENCY_BAND_RANGES = [
+  { key: 'subBass', minHz: 20, maxHz: 60 },
+  { key: 'bass', minHz: 60, maxHz: 250 },
+  { key: 'mid', minHz: 250, maxHz: 4000 },
+  { key: 'high', minHz: 4000, maxHz: Infinity }
+] as const;
+
+export type FrequencyBandKey = (typeof FREQUENCY_BAND_RANGES)[number]['key'];
+
+export type FrequencyBands = Record<FrequencyBandKey, number>;
+
+export type AudioAnalysisFrame = {
+  bands: FrequencyBands;
+  bins: Float32Array;
+  binCount: number;
+  binWidthHz: number;
+  sampleRate: number;
+  overall: number;
+  bassEnergy: number;
+  bassAverage: number;
+  beat: boolean;
+  beatStrength: number;
+  /** Decaying pulse energy for smooth glow after a transient. */
+  beatEnergy: number;
+  active: boolean;
+};
+
+const BIN_ATTACK = 0.42;
+const BIN_RELEASE = 0.12;
+const BAND_SMOOTHING = 0.28;
+
+export class AudioAnalyzer {
+  private smoothedBins = new Float32Array(0);
+  private readonly bandValues = new Float32Array(FREQUENCY_BAND_RANGES.length);
+  private readonly beatDetector = new BeatDetector();
+
+  readonly frame: AudioAnalysisFrame = {
+    bands: { subBass: 0, bass: 0, mid: 0, high: 0 },
+    bins: this.smoothedBins,
+    binCount: 0,
+    binWidthHz: 0,
+    sampleRate: 0,
+    overall: 0,
+    bassEnergy: 0,
+    bassAverage: 0,
+    beat: false,
+    beatStrength: 0,
+    beatEnergy: 0,
+    active: false
+  };
+
+  update(event: AudioFftEvent | null | undefined, sensitivity: number): AudioAnalysisFrame {
+    const sens = clamp01(sensitivity);
+
+    if (!event) {
+      this.reset();
+      return this.frame;
+    }
+
+    const sampleRate = positive(event.samplingRate);
+    const rawBins = Array.isArray(event.bins) ? event.bins : null;
+
+    const eventBinCount = positive(event.binCount);
+    const eventFftSize = positive(event.fftSize);
+    const eventBinWidth = positive(event.binWidthHz);
+
+    let binCount = rawBins ? rawBins.length : eventBinCount;
+    if (!binCount && eventFftSize) binCount = Math.floor(eventFftSize / 2);
+
+    const fftSize = eventFftSize || binCount * 2;
+    const binWidthHz =
+      eventBinWidth || (sampleRate > 0 && fftSize > 0 ? sampleRate / fftSize : 0);
+
+    if (sampleRate <= 0 || binCount < 2 || binWidthHz <= 0) {
+      this.reset();
+      return this.frame;
+    }
+
+    if (this.smoothedBins.length !== binCount) {
+      this.smoothedBins = new Float32Array(binCount);
+      this.frame.bins = this.smoothedBins;
+      this.bandValues.fill(0);
+      this.beatDetector.reset();
+    }
+
+    const levels = Array.isArray(event.levels) ? event.levels : null;
+
+    for (let i = 0; i < binCount; i++) {
+      const raw = rawBins
+        ? Number(rawBins[i] ?? 0)
+        : fallbackFromDisplayLevels(i, binCount, binWidthHz, levels, sampleRate);
+
+      const magnitude = normalizedMagnitude(raw);
+      const previous = this.smoothedBins[i];
+      const coefficient = magnitude > previous ? BIN_ATTACK : BIN_RELEASE;
+
+      this.smoothedBins[i] = previous + (magnitude - previous) * coefficient;
+    }
+
+    // A little user-controlled gain keeps quiet tracks expressive without
+    // turning silence into false beats.
+    const gain = 1.15 + sens * 1.55;
+
+    for (let bandIndex = 0; bandIndex < FREQUENCY_BAND_RANGES.length; bandIndex++) {
+      const range = FREQUENCY_BAND_RANGES[bandIndex];
+      const start = Math.max(1, Math.ceil(range.minHz / binWidthHz));
+      const end = Math.min(
+        binCount - 1,
+        range.maxHz === Infinity
+          ? binCount - 1
+          : Math.floor(range.maxHz / binWidthHz)
+      );
+
+      let target = 0;
+
+      if (end >= start) {
+        let squaredSum = 0;
+        let count = 0;
+
+        for (let bin = start; bin <= end; bin++) {
+          const value = this.smoothedBins[bin];
+          squaredSum += value * value;
+          count++;
+        }
+
+        if (count > 0) {
+          target = clamp01(Math.sqrt(squaredSum / count) * gain);
+        }
+      }
+
+      this.bandValues[bandIndex] +=
+        (target - this.bandValues[bandIndex]) * BAND_SMOOTHING;
+    }
+
+    const subBass = this.bandValues[0];
+    const bass = this.bandValues[1];
+    const mid = this.bandValues[2];
+    const high = this.bandValues[3];
+
+    this.frame.bands.subBass = subBass;
+    this.frame.bands.bass = bass;
+    this.frame.bands.mid = mid;
+    this.frame.bands.high = high;
+
+    this.frame.overall = clamp01(
+      subBass * 0.2 + bass * 0.25 + mid * 0.35 + high * 0.2
+    );
+    this.frame.bassEnergy = clamp01(
+      (subBass * 0.35 + bass * 0.65) * (1 + sens * 0.25)
+    );
+
+    const nowMs = getNowMs();
+    const beat = this.beatDetector.update(this.frame.bassEnergy, sens, nowMs);
+
+    this.frame.bassAverage = beat.average;
+    this.frame.beat = beat.beat;
+    this.frame.beatStrength = beat.strength;
+    this.frame.beatEnergy = this.beatDetector.pulseEnergy;
+    this.frame.binCount = binCount;
+    this.frame.binWidthHz = binWidthHz;
+    this.frame.sampleRate = sampleRate;
+    this.frame.active = this.frame.overall > 0.008 || this.frame.bassEnergy > 0.012;
+
+    return this.frame;
+  }
+
+  reset() {
+    this.smoothedBins.fill(0);
+    this.bandValues.fill(0);
+    this.beatDetector.reset();
+
+    this.frame.bins = this.smoothedBins;
+    this.frame.binCount = 0;
+    this.frame.binWidthHz = 0;
+    this.frame.sampleRate = 0;
+    this.frame.bands.subBass = 0;
+    this.frame.bands.bass = 0;
+    this.frame.bands.mid = 0;
+    this.frame.bands.high = 0;
+    this.frame.overall = 0;
+    this.frame.bassEnergy = 0;
+    this.frame.bassAverage = 0;
+    this.frame.beat = false;
+    this.frame.beatStrength = 0;
+    this.frame.beatEnergy = 0;
+    this.frame.active = false;
+  }
+}
+
+/**
+ * Legacy fallback for events without raw bins. Native now supplies bins, but
+ * older cached plugins may only send the 48 log-spaced display levels.
+ */
+const fallbackFromDisplayLevels = (
+  binIndex: number,
+  binCount: number,
+  binWidthHz: number,
+  levels: number[] | null,
+  sampleRate: number
+): number => {
+  if (!levels || levels.length === 0) return 0;
+
+  const nyquist = sampleRate / 2;
+  const minHz = Math.min(40, nyquist / 2);
+  const hz = Math.max(minHz, binIndex * binWidthHz);
+  const ratio = Math.max(1.000001, nyquist / minHz);
+  const position = Math.log(hz / minHz) / Math.log(ratio);
+  const levelIndex = Math.max(
+    0,
+    Math.min(levels.length - 1, Math.floor(position * levels.length))
+  );
+
+  const display = Number(levels[levelIndex]);
+  return normalizedMagnitude(display / 100) * Math.min(1, 48 / Math.max(1, binCount));
+};
+
+const normalizedMagnitude = (value: number) =>
+  Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+
+const positive = (value: number | undefined): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+
+const clamp01 = (value: number) =>
+  Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+
+const getNowMs = () =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+
+=== NOW PLAYING TOP ===
+import { useMemo, useRef } from 'react';
+import {
+  AudioWaveform,
+  Disc3,
+  Maximize2,
+  Pause,
+  Play,
+  SkipBack,
+  SkipForward
+} from 'lucide-react';
+import { getContrastText, hexToRgba } from '../palette/paletteStore';
+import type { PaletteColors, Song } from '../types/audix';
+import type { AudioAnalysisFrame } from '../visualizer/audioAnalysis';
+import HolographicDancer from './HolographicDancer';
+
+type NowPlayingViewProps = {
+  current: Song | null;
+  playing: boolean;
+  position: number;
+  duration: number;
+  fftLevels: number[];
+  activeColors: PaletteColors;
+  visualizerMessage: string;
+  canRetryVisualizer: boolean;
+  onRetryVisualizer: () => void;
+  onTogglePlayback: () => void;
+  onPrevious: () => void;
+  onNext: () => void;
+  onSeek: (positionMs: number) => void;
+  formatTime: (ms: number) => string;
+  onOpenStudio?: () => void;
+  analysisFrame?: AudioAnalysisFrame;
+};
+
+const RING_VIEWBOX = 280;
+const RING_CENTER = RING_VIEWBOX / 2;
+const PROGRESS_RADIUS = 124;
+const PROGRESS_CIRCUMFERENCE = 2 * Math.PI * PROGRESS_RADIUS;
+const RADIAL_BAR_COUNT = 48;
+const WAVEFORM_BAR_COUNT = 48;
+
+export default function NowPlayingView({
+  current,
+  playing,
+  position,
+  duration,
+  fftLevels,
+  activeColors,
+  visualizerMessage,
+  canRetryVisualizer,
+  onRetryVisualizer,
+  onTogglePlayback,
+  onPrevious,
+  onNext,
+  onSeek,
+  formatTime,
+  onOpenStudio,
+  analysisFrame
+}: NowPlayingViewProps) {
+  const ringRef = useRef<SVGSVGElement | null>(null);
+  const draggingRingRef = useRef<boolean>(false);
+
+  const [primary, secondary, glow, highlight, surface] = activeColors;
+
+  const progress = useMemo(() => {
+    if (!duration || duration <= 0) return 0;
+    return Math.min(1, Math.max(0, position / duration));
+  }, [position, duration]);
+
+  // Average & bass FFT energy derived purely from real audioFft samples (0 when inactive).
+  const { bassEnergy, avgEnergy } = useMemo(() => {
+    if (!fftLevels.length) return { bassEnergy: 0, avgEnergy: 0 };
+    let bassSum = 0;
+    const bassBins = Math.min(8, fftLevels.length);
+    for (let i = 0; i < bassBins; i++) {
+      bassSum += fftLevels[i] ?? 0;
+    }
+    let totalSum = 0;
+    for (let i = 0; i < fftLevels.length; i++) {
+      totalSum += fftLevels[i] ?? 0;
+    }
+    return {
+      bassEnergy: bassBins ? bassSum / (bassBins * 100) : 0,
+      avgEnergy: totalSum / (fftLevels.length * 100)
+    };
+  }, [fftLevels]);
+
+  const hasLiveFft = avgEnergy > 0.005;
+
+  // Map real FFT bins cleanly across radial and waveform bars.
+  const radialBars = useMemo(() => {
+    return Array.from({ length: RADIAL_BAR_COUNT }, (_, i) => {
+      const binIndex = Math.min(
+        fftLevels.length - 1,
+        Math.floor((i * Math.max(1, fftLevels.length)) / RADIAL_BAR_COUNT)
+      );
+      const level = Math.max(0, Math.min(100, fftLevels[binIndex] ?? 0));
+      const angleDeg = (i / RADIAL_BAR_COUNT) * 360 - 90;
+      const angleRad = (angleDeg * Math.PI) / 180;
+      const innerR = 92;
+      const outerR = innerR + 2.5 + (level / 100) * 20;
+
+      return {
+        x1: RING_CENTER + Math.cos(angleRad) * innerR,
+        y1: RING_CENTER + Math.sin(angleRad) * innerR,
+        x2: RING_CENTER + Math.cos(angleRad) * outerR,
+        y2: RING_CENTER + Math.sin(angleRad) * outerR,
+        level
+      };
+    });
+  }, [fftLevels]);
+
+  // Symmetrical FFT waveform (lows concentrated toward edges/center cleanly)
+  const waveformBars = useMemo(() => {
+    const half = WAVEFORM_BAR_COUNT / 2;
+    return Array.from({ length: WAVEFORM_BAR_COUNT }, (_, i) => {
+      const distanceFromCenter = Math.abs(i - (half - 0.5)) / half;
+      const binIndex = Math.min(
+        fftLevels.length - 1,
+        Math.floor(distanceFromCenter * Math.max(1, fftLevels.length - 1))
+      );
+      const level = Math.max(0, Math.min(100, fftLevels[binIndex] ?? 0));
+      return level;
+    });
+  }, [fftLevels]);
+
+  const progressDashOffset = PROGRESS_CIRCUMFERENCE * (1 - progress);
+  const thumbAngleRad = (progress * 2 * Math.PI) - Math.PI / 2;
+  const thumbX = RING_CENTER + Math.cos(thumbAngleRad) * PROGRESS_RADIUS;
+  const thumbY = RING_CENTER + Math.sin(thumbAngleRad) * PROGRESS_RADIUS;
+
+  const seekFromPointer = (clientX: number, clientY: number) => {
+    if (!current || !duration || duration <= 0) return;
+    const svg = ringRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    // Angle clockwise from 12 o'clock (-90 deg)
+    let angle = Math.atan2(clientY - cy, clientX - cx) + Math.PI / 2;
+    if (angle < 0) angle += 2 * Math.PI;
+    const ratio = Math.min(1, Math.max(0, angle / (2 * Math.PI)));
+    onSeek(Math.round(ratio * duration));
+  };
+
+  const artistBadgeText = getContrastText(primary);
+  const playBtnText = getContrastText(secondary);
+
+  return (
+    <section
+
+=== NOW PLAYING VISUALIZER ===
+            `,
+            boxShadow: `
+              0 0 ${hasLiveFft ? Math.round(24 + bassEnergy * 34) : 18}px ${hexToRgba(glow, hasLiveFft ? 0.28 + bassEnergy * 0.42 : 0.18)},
+              inset 0 0 28px rgba(0, 0, 0, 0.55)
+            `,
+            borderColor: hexToRgba(glow, 0.35)
+          }}
+        >
+          <div className="circular-art-core">
+            <Disc3
+              size={38}
+              className={playing ? 'disc-spin' : ''}
+              style={{ color: highlight }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Music-Reactive Symmetrical Waveform (driven purely by audioFft) */}
+      <div className="reactive-waveform" aria-label="Live audio waveform">
+        {waveformBars.map((level, idx) => {
+          const heightPct = hasLiveFft ? Math.max(6, level) : 5;
+          return (
+            <span
+              key={idx}
+              className="wave-bar"
+              style={{
+                height: `${heightPct}%`,
+                background:
+                  level > 55
+                    ? `linear-gradient(180deg, ${highlight}, #ffffff, ${highlight})`
+                    : level > 15
+                      ? `linear-gradient(180deg, ${glow}, rgba(255,255,255,0.88), ${glow})`
+                      : 'rgba(255, 255, 255, 0.28)',
+                boxShadow:
+                  level > 45
+                    ? `0 0 8px ${hexToRgba(glow, 0.55)}`
+                    : undefined
+              }}
+            />
+          );
+        })}
+      </div>
+
+      {/* Transport Controls: Previous, Glowing Play/Pause, Next */}
+      <div className="now-transport">
+        <button
+          className="circle-transport-btn"
+          onClick={onPrevious}
+          aria-label="Previous"
+        >
+          <SkipBack size={18} />
+        </button>
+
+        <button
+          className="circle-play-btn"
+          onClick={onTogglePlayback}
+          aria-label={playing ? 'Pause' : 'Play'}
+          style={{
+            background: `linear-gradient(145deg, ${primary}, ${secondary})`,
+            color: playBtnText,
+            boxShadow: `0 10px 30px ${hexToRgba(primary, 0.48)}, inset 0 1px 1px rgba(255,255,255,0.28)`
+          }}
+        >
+          <HolographicDancer
+            playing={playing}
+            hasSong={!!current}
+            activeColors={activeColors}
+            frame={analysisFrame}
+            fftLevels={fftLevels}
+          />
+          <span className="play-pause-glyph" aria-hidden="true">
+            {playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
+          </span>
+        </button>
+
+        <button
+          className="circle-transport-btn"
+          onClick={onNext}
+          aria-label="Next"
+        >
+          <SkipForward size={18} />
+        </button>
+      </div>
+
+      <div className="now-status-row">
+        <small>
+          {current
+            ? playing
+              ? hasLiveFft
+                ? 'LIVE AUDIO FFT ACTIVE'
+                : visualizerMessage
+              : 'Playback paused'
+            : 'Tap Play or open Library to pick a track.'}
+        </small>
+
+        {canRetryVisualizer && (
+          <button className="text-btn" onClick={onRetryVisualizer}>
+            ENABLE LIVE FFT
+          </button>
+        )}
+
+        {onOpenStudio && (
+          <button className="studio-open-btn" onClick={onOpenStudio}>
+            <Maximize2 size={14} /> Visualizer Studio
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+=== APP IMPORTS AND FFT STATE ===
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+import {
+  AudioLines,
+  AudioWaveform,
+  Home,
+  Library,
+  Music2,
+  Palette,
+  Play,
+  RefreshCw,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Volume2,
+  WandSparkles
+} from 'lucide-react';
+import NowPlayingView from '../components/NowPlayingView';
+import PaletteCreator from '../components/PaletteCreator';
+import VisualizerStudio from '../components/VisualizerStudio';
+import MetallicVolumeKnob from '../components/MetallicVolumeKnob';
+import ManualEqualizer from '../components/ManualEqualizer';
+import OrbVisualizer from '../components/OrbVisualizer';
+import { AudioAnalyzer } from '../visualizer/audioAnalysis';
+import {
+  BUILT_IN_PALETTES,
+  applyPaletteToDocument,
+  derivePaletteFromSingleColor,
+  loadActivePaletteId,
+  loadApplyColorToAll,
+  loadCustomPalettes,
+  saveActivePaletteId,
+  saveApplyColorToAll,
+  saveCustomPalettes
+} from '../palette/paletteStore';
+import type {
+  AudixAudioPlugin,
+  PaletteColors,
+  PluginListenerHandle,
+  SavedPalette,
+  Song,
+  Tab
+} from '../types/audix';
+
+const AudixAudio = registerPlugin<AudixAudioPlugin>('AudixAudio');
+
+const effects = [
+  'Reverb',
+  'Hall Effect',
+  'Echo',
+  'Clear Vocals',
+  'Big House',
+  'Deep Clear',
+  'Lo-Fi',
+  'Air Light',
+  'FM Effect',
+  'Bass Mic',
+  'Sweet'
+];
+
+const formatTime = (ms: number) => {
+  const seconds = Math.floor(Math.max(0, ms) / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+};
+
+type EffectResult = Awaited<ReturnType<AudixAudioPlugin['setEffect']>>;
+
+const isEffectApplied = (result: EffectResult) =>
+  result.applied ??
+  (result.equalizerAvailable ||
+    result.bassBoostAvailable ||
+    result.reverbAvailable);
+
+const FFT_BIN_COUNT = 48;
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>('Home');
+  const [songs, setSongs] = useState<Song[]>([]);
+  const [current, setCurrent] = useState<Song | null>(null);
+
+  const [playing, setPlaying] = useState(false);
+  const [position, setPosition] = useState(0);
+  const [duration, setDuration] = useState(0);
+
+  const [speed, setSpeed] = useState(1);
+  const [pitch, setPitch] = useState(1);
+  const [activeEffect, setActiveEffect] = useState('');
+
+  // Refs keep native calls in sync with the latest UI state and let playback
+  // listeners read fresh values without being re-registered on every render.
+  const speedRef = useRef(speed);
+  const pitchRef = useRef(pitch);
+  const activeEffectRef = useRef(activeEffect);
+  const currentRef = useRef<Song | null>(null);
+  const songsRef = useRef<Song[]>([]);
+  const playSongRef = useRef<(song: Song) => void>(() => {});
+  const playRequestIdRef = useRef(0);
+  const visualizerRequestIdRef = useRef(0);
+  const preparingRef = useRef(false);
+  const playerReadyRef = useRef(false);
+
+  useEffect(() => {
+    speedRef.current = speed;
+  }, [speed]);
+
+  useEffect(() => {
+    pitchRef.current = pitch;
+  }, [pitch]);
+
+  useEffect(() => {
+    activeEffectRef.current = activeEffect;
+  }, [activeEffect]);
+
+  useEffect(() => {
+    currentRef.current = current;
+  }, [current]);
+
+  useEffect(() => {
+    songsRef.current = songs;
+  }, [songs]);
+
+  const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState(
+    'Scan your device to find music stored on your phone.'
+  );
+
+  const [fftLevels, setFftLevels] = useState<number[]>(
+    Array(FFT_BIN_COUNT).fill(0)
+  );
+  const [visualizerMessage, setVisualizerMessage] = useState(
+    'Start music playback to activate the visualizer.'
+  );
+  const [visualizerBlocked, setVisualizerBlocked] = useState(false);
+  const [visualizerAttempt, setVisualizerAttempt] = useState(0);
+  const [appVisible, setAppVisible] = useState(() => !document.hidden);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [visualizerSensitivity, setVisualizerSensitivity] = useState(0.55);
+  const [volume, setVolume] = useState(1);
+
+  const [manualEq, setManualEq] = useState<number[]>([0, 0, 0, 0, 0]);
+  const [eqAvailable, setEqAvailable] = useState(false);
+  const [eqMessage, setEqMessage] = useState('Play a song to check Android Equalizer support.');
+
+  const analyzerRef = useRef<AudioAnalyzer>(new AudioAnalyzer());
+  const sensitivityRef = useRef(visualizerSensitivity);
+
+  useEffect(() => {
+    sensitivityRef.current = visualizerSensitivity;
+  }, [visualizerSensitivity]);
+
+  // Palette Creator state
+  const [customPalettes, setCustomPalettes] = useState<SavedPalette[]>(() =>
+    loadCustomPalettes()
+
+=== APP VISUALIZER CONNECTION ===
+          <button
+            className="icon-btn"
+            onClick={() => setTab('Library')}
+            aria-label="Search music"
+          >
+            <Search size={19} />
+          </button>
+        </div>
+      </header>
+
+      {tab === 'Home' && (
+        <>
+          <OrbVisualizer
+            frame={analyzerRef.current.frame}
+            fftLevels={fftLevels}
+            activeColors={activeColors}
+            playing={playing}
+          />
+
+          <NowPlayingView
+            current={current}
+            playing={playing}
+            position={position}
+            duration={duration}
+            fftLevels={fftLevels}
+            activeColors={activeColors}
+            visualizerMessage={visualizerMessage}
+            canRetryVisualizer={isAndroid && playing && visualizerBlocked}
+            onRetryVisualizer={retryVisualizer}
+            onTogglePlayback={() => void togglePlayback()}
+            onPrevious={() => playRelative(-1)}
+            onNext={() => playRelative(1)}
+            onSeek={handleSeek}
+            formatTime={formatTime}
+            onOpenStudio={() => setStudioOpen(true)}
+            analysisFrame={analyzerRef.current.frame}
+          />
+
+          <MetallicVolumeKnob volume={volume} onVolumeChange={applyVolume} />
+
